@@ -8,12 +8,17 @@ import android.provider.ContactsContract
 import androidx.core.content.ContextCompat
 import com.example.data.db.AppDao
 import com.example.data.db.CallLogDao
+import com.example.data.model.BlockPatternType
 import com.example.data.model.BlockedNumberEntity
+import com.example.data.model.BlockedPatternEntity
 import com.example.data.model.CallLogEntity
+import com.example.data.model.CallRecordingEntity
 import com.example.data.model.CallType
 import com.example.data.model.ContactEntity
 import com.example.data.model.SpamReportEntity
 import com.example.data.model.SpamRiskLevel
+import com.example.util.CallBlockingManager
+import com.example.util.CallRecordingManager
 import com.example.util.CarrierLookupEngine
 import com.example.util.SimManager
 import kotlinx.coroutines.Dispatchers
@@ -30,7 +35,8 @@ data class NumberLookupResult(
     val isBlocked: Boolean,
     val carrierName: String,
     val location: String,
-    val riskLevel: SpamRiskLevel
+    val riskLevel: SpamRiskLevel,
+    val blockedReason: String = ""
 )
 
 class DialerRepository(
@@ -38,6 +44,9 @@ class DialerRepository(
     private val context: Context,
     private val callLogDao: CallLogDao? = null
 ) {
+
+    val callBlockingManager: CallBlockingManager = CallBlockingManager(context)
+    val callRecordingManager: CallRecordingManager = CallRecordingManager(context)
 
     val callHistoryRepository: CallHistoryRepository? =
         callLogDao?.let { CallHistoryRepository(it, appDao, context) }
@@ -47,13 +56,12 @@ class DialerRepository(
     val allCallLogs: Flow<List<CallLogEntity>> = callLogDao?.getAllCallLogs() ?: appDao.getAllCallLogs()
     val allSpamReports: Flow<List<SpamReportEntity>> = appDao.getAllSpamReports()
     val blockedNumbers: Flow<List<BlockedNumberEntity>> = appDao.getAllBlockedNumbers()
+    val blockedPatterns: Flow<List<BlockedPatternEntity>> = appDao.getAllBlockedPatterns()
+    val allRecordings: Flow<List<CallRecordingEntity>> = appDao.getAllRecordings()
 
     suspend fun lookupNumber(rawNumber: String): NumberLookupResult = withContext(Dispatchers.IO) {
         val cleanNumber = rawNumber.replace("[^0-9+]".toRegex(), "")
         val carrier = CarrierLookupEngine.lookup(rawNumber)
-
-        val isBlocked = appDao.isNumberBlocked(rawNumber) ||
-            (cleanNumber.isNotEmpty() && appDao.isNumberBlocked(cleanNumber))
 
         val contact = appDao.findContactByNumber(rawNumber)
             ?: (if (cleanNumber.isNotEmpty()) appDao.findContactByNumber(cleanNumber) else null)
@@ -65,6 +73,17 @@ class DialerRepository(
             spam != null -> spam.reportedName
             else -> CarrierLookupEngine.formatDisplayNumber(rawNumber)
         }
+
+        val blockDecision = CallBlockingManager.evaluateCall(
+            rawNumber = rawNumber,
+            callerName = contact?.name ?: spam?.reportedName.orEmpty(),
+            blockedNumbers = appDao.getAllBlockedNumbersSnapshot(),
+            patterns = appDao.getEnabledBlockedPatternsSnapshot(),
+            spamReport = spam,
+            autoBlockHighRisk = callBlockingManager.isAutoBlockHighRiskEnabled(),
+            blockHiddenNumbers = callBlockingManager.isBlockHiddenNumbersEnabled()
+        )
+        val isBlocked = blockDecision.shouldBlock
 
         val riskLevel = when {
             spam != null -> spam.riskLevel
@@ -82,7 +101,8 @@ class DialerRepository(
             isBlocked = isBlocked,
             carrierName = carrier.name,
             location = if (carrier.circle.isNotEmpty()) carrier.circle else carrier.country,
-            riskLevel = riskLevel
+            riskLevel = riskLevel,
+            blockedReason = blockDecision.reason
         )
     }
 
@@ -109,7 +129,7 @@ class DialerRepository(
         spamCategory: String = "",
         simSlot: Int = 1,
         timestamp: Long = System.currentTimeMillis()
-    ) = withContext(Dispatchers.IO) {
+    ): Long = withContext(Dispatchers.IO) {
         val entry = CallLogEntity(
             number = number,
             cachedName = cachedName,
@@ -129,6 +149,32 @@ class DialerRepository(
         }
     }
 
+    suspend fun saveRecording(recording: CallRecordingEntity): Long = withContext(Dispatchers.IO) {
+        val insertedId = appDao.insertRecording(recording)
+        callRecordingManager.enforceRetentionAndQuota(appDao)
+        insertedId
+    }
+
+    suspend fun toggleRecordingPin(recording: CallRecordingEntity) = withContext(Dispatchers.IO) {
+        appDao.updateRecording(recording.copy(isPinned = !recording.isPinned))
+    }
+
+    suspend fun deleteRecording(recording: CallRecordingEntity) = withContext(Dispatchers.IO) {
+        callRecordingManager.deleteSingleRecording(recording, appDao)
+    }
+
+    suspend fun cleanupRecordingsByPolicy(): Int = withContext(Dispatchers.IO) {
+        callRecordingManager.enforceRetentionAndQuota(appDao)
+    }
+
+    suspend fun deleteUnpinnedRecordings(): Int = withContext(Dispatchers.IO) {
+        callRecordingManager.deleteAllUnpinned(appDao)
+    }
+
+    suspend fun deleteAllRecordings(): Int = withContext(Dispatchers.IO) {
+        callRecordingManager.deleteAllRecordings(appDao)
+    }
+
     suspend fun blockNumber(number: String, name: String = "", reason: String = "Blocked by user") =
         withContext(Dispatchers.IO) {
             appDao.blockNumber(
@@ -142,6 +188,34 @@ class DialerRepository(
 
     suspend fun unblockNumber(number: String) = withContext(Dispatchers.IO) {
         appDao.unblockNumber(number)
+        appDao.getAllBlockedNumbersSnapshot()
+            .filter { CallBlockingManager.matchesBlockedNumber(number, it) }
+            .forEach { appDao.unblockNumber(it.number) }
+    }
+
+    suspend fun addBlockedPattern(
+        pattern: String,
+        patternType: BlockPatternType,
+        label: String,
+        reason: String
+    ) = withContext(Dispatchers.IO) {
+        appDao.insertBlockedPattern(
+            BlockedPatternEntity(
+                pattern = pattern.trim(),
+                patternType = patternType,
+                label = label.trim(),
+                reason = reason.trim().ifBlank { "Spam Pattern" },
+                isEnabled = true
+            )
+        )
+    }
+
+    suspend fun toggleBlockedPattern(pattern: BlockedPatternEntity) = withContext(Dispatchers.IO) {
+        appDao.updateBlockedPattern(pattern.copy(isEnabled = !pattern.isEnabled))
+    }
+
+    suspend fun deleteBlockedPattern(id: Long) = withContext(Dispatchers.IO) {
+        appDao.deleteBlockedPattern(id)
     }
 
     suspend fun reportSpam(

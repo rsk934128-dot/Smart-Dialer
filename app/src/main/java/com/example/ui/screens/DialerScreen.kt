@@ -3,8 +3,6 @@ package com.example.ui.screens
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,20 +14,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.PhoneInTalk
 import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -42,33 +32,26 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.components.AddContactDialog
 import com.example.ui.components.PermissionRationaleDialog
 import com.example.ui.components.T9KeypadInterface
-import com.example.ui.theme.AvatarColors
-import com.example.ui.theme.CallGreen
+import com.example.ui.components.T9SearchResultsList
 import com.example.ui.theme.SpamRed
 import com.example.ui.theme.VerifiedTeal
 import com.example.ui.viewmodel.AppLanguage
 import com.example.ui.viewmodel.DialerViewModel
 import com.example.util.CarrierLookupEngine
 import com.example.util.PermissionHelper
-import com.example.util.T9SearchEngine
 
 @Composable
 fun DialerScreen(
@@ -78,6 +61,7 @@ fun DialerScreen(
     val inputNumber by viewModel.inputNumber.collectAsState()
     val isKeypadVisible by viewModel.isKeypadVisible.collectAsState()
     val t9Matches by viewModel.t9Matches.collectAsState()
+    val t9CallLogMatches by viewModel.t9CallLogMatches.collectAsState()
     val language by viewModel.currentLanguage.collectAsState()
     val availableSims by viewModel.availableSims.collectAsState()
     val selectedSimSlot by viewModel.selectedSimSlot.collectAsState()
@@ -151,18 +135,32 @@ fun DialerScreen(
                     )
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     OutlinedButton(
                         onClick = { viewModel.simulateSafeIncomingCall() },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        contentPadding = PaddingValues(horizontal = 7.dp, vertical = 2.dp),
                         modifier = Modifier
                             .height(28.dp)
                             .testTag("btn_test_verified_call")
                     ) {
                         Text(
-                            text = if (language == AppLanguage.BENGALI) "ভেরিফাইড কল" else "Verified",
+                            text = if (language == AppLanguage.BENGALI) "ভেরিফাইড" else "Verified",
                             fontSize = 10.sp,
                             color = VerifiedTeal
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = { viewModel.simulateUnknownAiIncomingCall() },
+                        contentPadding = PaddingValues(horizontal = 7.dp, vertical = 2.dp),
+                        modifier = Modifier
+                            .height(28.dp)
+                            .testTag("btn_test_ai_unknown_call")
+                    ) {
+                        Text(
+                            text = if (language == AppLanguage.BENGALI) "AI লুকআপ" else "AI Unknown",
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.primary
                         )
                     }
 
@@ -176,14 +174,14 @@ fun DialerScreen(
                                 reportsCount = 1420
                             )
                         },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        contentPadding = PaddingValues(horizontal = 7.dp, vertical = 2.dp),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = SpamRed),
                         modifier = Modifier
                             .height(28.dp)
                             .testTag("btn_test_spam_call")
                     ) {
                         Text(
-                            text = if (language == AppLanguage.BENGALI) "স্প্যাম কল" else "Spam Call",
+                            text = if (language == AppLanguage.BENGALI) "স্প্যাম" else "Spam",
                             fontSize = 10.sp,
                             color = SpamRed
                         )
@@ -266,163 +264,21 @@ fun DialerScreen(
             }
         }
 
-        // T9 Matching Contacts Preview list
+        // T9 Matching Contacts & Call Logs Preview list
         if (inputNumber.isNotEmpty()) {
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                if (t9Matches.isNotEmpty()) {
-                    items(t9Matches.take(6)) { match ->
-                        val contact = match.contact
-                        val avatarBg = AvatarColors[contact.avatarColorIndex % AvatarColors.size]
-                        val primaryColor = MaterialTheme.colorScheme.primary
-                        val highlightedName = remember(contact.name, match.matchedNameIndices, primaryColor) {
-                            buildAnnotatedString {
-                                contact.name.forEachIndexed { idx, ch ->
-                                    if (idx in match.matchedNameIndices) {
-                                        withStyle(
-                                            SpanStyle(
-                                                color = primaryColor,
-                                                fontWeight = FontWeight.ExtraBold,
-                                                background = primaryColor.copy(alpha = 0.14f)
-                                            )
-                                        ) {
-                                            append(ch)
-                                        }
-                                    } else {
-                                        append(ch)
-                                    }
-                                }
-                            }
-                        }
-                        val highlightedNumber = remember(contact.phoneNumber, match.matchedNumberRange, primaryColor) {
-                            buildAnnotatedString {
-                                contact.phoneNumber.forEachIndexed { idx, ch ->
-                                    val range = match.matchedNumberRange
-                                    if (range != null && idx in range) {
-                                        withStyle(
-                                            SpanStyle(
-                                                color = primaryColor,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        ) {
-                                            append(ch)
-                                        }
-                                    } else {
-                                        append(ch)
-                                    }
-                                }
-                            }
-                        }
-
-                        Card(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    viewModel.setInputNumber(contact.phoneNumber)
-                                }
-                                .testTag("t9_match_card_${contact.id}"),
-                            shape = RoundedCornerShape(14.dp),
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.surface
-                            )
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(38.dp)
-                                        .clip(CircleShape)
-                                        .background(avatarBg),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = contact.name.take(1).uppercase(),
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color.White,
-                                        fontSize = 16.sp
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Text(
-                                            text = highlightedName,
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontSize = 14.sp,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f, fill = false)
-                                        )
-                                        Surface(
-                                            shape = RoundedCornerShape(6.dp),
-                                            color = if (match.matchType == T9SearchEngine.MatchType.NAME) {
-                                                primaryColor.copy(alpha = 0.12f)
-                                            } else {
-                                                CallGreen.copy(alpha = 0.12f)
-                                            }
-                                        ) {
-                                            Text(
-                                                text = if (match.matchType == T9SearchEngine.MatchType.NAME) "T9" else "NUM",
-                                                fontSize = 9.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = if (match.matchType == T9SearchEngine.MatchType.NAME) primaryColor else CallGreen,
-                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                                            )
-                                        }
-                                    }
-                                    Text(
-                                        text = highlightedNumber,
-                                        fontSize = 12.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                IconButton(
-                                    onClick = { viewModel.startCall(contact.phoneNumber) },
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .size(48.dp)
-                                        .testTag("t9_match_call_${contact.id}")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Call,
-                                        contentDescription = "Call ${contact.name}",
-                                        tint = CallGreen,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    item {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 12.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = if (language == AppLanguage.BENGALI) "কোন পরিচিতি মেলেনি" else "No matching contact in phonebook",
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-            }
+            T9SearchResultsList(
+                inputQuery = inputNumber,
+                contactMatches = t9Matches,
+                callLogMatches = t9CallLogMatches,
+                language = language,
+                onSelectNumber = { number -> viewModel.setInputNumber(number) },
+                onCallContact = { contact -> viewModel.startCall(contact.phoneNumber) },
+                onCallLogEntry = { log ->
+                    viewModel.startCall(log.number, overrideSimSlot = log.simSlot)
+                },
+                onAddContactClick = { showAddContactDialog = true },
+                modifier = Modifier.weight(1f)
+            )
         } else {
             Spacer(modifier = Modifier.weight(1f))
         }
@@ -435,7 +291,9 @@ fun DialerScreen(
         ) {
             T9KeypadInterface(
                 inputQuery = inputNumber,
-                matchCount = t9Matches.size,
+                matchCount = t9Matches.size + t9CallLogMatches.size,
+                contactMatchCount = t9Matches.size,
+                callLogMatchCount = t9CallLogMatches.size,
                 language = language,
                 availableSims = availableSims,
                 selectedSimSlot = selectedSimSlot,

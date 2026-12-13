@@ -20,6 +20,7 @@ import androidx.compose.material.icons.automirrored.filled.CallMissed
 import androidx.compose.material.icons.automirrored.filled.CallReceived
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Card
@@ -58,7 +59,8 @@ fun CallLogCard(
     callLog: CallLogEntity,
     onCallClick: () -> Unit,
     onDetailsClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    hasRecording: Boolean = false
 ) {
     val typeColor = when (callLog.type) {
         CallType.INCOMING -> CallGreen
@@ -167,6 +169,33 @@ fun CallLogCard(
                                 color = SpamRed,
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                             )
+                        }
+                    }
+
+                    if (hasRecording) {
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = AccentBlue.copy(alpha = 0.14f),
+                            modifier = Modifier.testTag("call_log_recorded_${callLog.id}")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.GraphicEq,
+                                    contentDescription = "Recorded Call",
+                                    tint = AccentBlue,
+                                    modifier = Modifier.size(10.dp)
+                                )
+                                Text(
+                                    text = "REC",
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = AccentBlue
+                                )
+                            }
                         }
                     }
                 }

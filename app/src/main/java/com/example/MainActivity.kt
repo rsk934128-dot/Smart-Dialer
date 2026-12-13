@@ -14,10 +14,12 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -39,6 +41,8 @@ import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.QueryStats
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -51,6 +55,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -81,10 +88,12 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.remote.CloudSyncRepository
 import com.example.util.DefaultDialerManager
 import com.example.util.PermissionHelper
+import com.example.util.configureAppCheck
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.auth.authStateFlow
@@ -97,8 +106,10 @@ import com.example.ui.components.PermissionRationaleDialog
 import com.example.ui.screens.AnalyticsScreen
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.CallBlockingScreen
+import com.example.ui.screens.CallRecordingStorageScreen
 import com.example.ui.screens.ContactsScreen
 import com.example.ui.screens.DialerScreen
+import com.example.ui.screens.FavoritesScreen
 import com.example.ui.screens.RecentsScreen
 import com.example.ui.screens.SpamShieldScreen
 import com.example.ui.theme.MyApplicationTheme
@@ -120,6 +131,9 @@ class MainActivity : ComponentActivity() {
     @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Step 1: Configure App Check with launch intent before any UI, ViewModels, or Firebase AI calls
+        configureAppCheck(this, intent)
+
         enableEdgeToEdge()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
@@ -152,7 +166,8 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onToggleMute = { viewModel.toggleMute() },
                                 onToggleSpeaker = { viewModel.toggleSpeaker() },
-                                onToggleHold = { viewModel.toggleHold() }
+                                onToggleHold = { viewModel.toggleHold() },
+                                onToggleRecord = { viewModel.toggleActiveCallRecording() }
                             )
                         }
                         if (activeCallState.isIncomingRinging) {
@@ -171,7 +186,8 @@ class MainActivity : ComponentActivity() {
                                     com.example.service.SmartInCallService.disconnectCurrentCall()
                                     viewModel.blockAndRejectIncomingCall()
                                 },
-                                onQuickSms = { msg -> viewModel.showSnackbar("SMS Sent: $msg") }
+                                onQuickSms = { msg -> viewModel.showSnackbar("SMS Sent: $msg") },
+                                onRetryAiLookup = { viewModel.retryIncomingAiLookup() }
                             )
                         }
                     }
@@ -251,6 +267,7 @@ fun MainAppContent(
     val scope = rememberCoroutineScope()
     var showAboutDialog by remember { mutableStateOf(false) }
     var showCallBlockingScreen by remember { mutableStateOf(false) }
+    var showCallRecordingStorageScreen by remember { mutableStateOf(false) }
     var showCloudAccountDialog by remember { mutableStateOf(false) }
     var showPermissionRationaleDialog by remember { mutableStateOf(false) }
     var isPermanentlyDenied by remember { mutableStateOf(false) }
@@ -335,9 +352,11 @@ fun MainAppContent(
         }
     }
 
-    // Back handling: close call blocking, pop input, or return to keypad
-    BackHandler(enabled = showCallBlockingScreen || currentTab != AppTab.KEYPAD || inputNumber.isNotEmpty()) {
-        if (showCallBlockingScreen) {
+    // Back handling: close overlays, pop input, or return to keypad
+    BackHandler(enabled = showCallRecordingStorageScreen || showCallBlockingScreen || currentTab != AppTab.KEYPAD || inputNumber.isNotEmpty()) {
+        if (showCallRecordingStorageScreen) {
+            showCallRecordingStorageScreen = false
+        } else if (showCallBlockingScreen) {
             showCallBlockingScreen = false
         } else if (inputNumber.isNotEmpty()) {
             viewModel.clearInput()
@@ -346,7 +365,42 @@ fun MainAppContent(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    val navItems = listOf(
+        Triple(
+            AppTab.KEYPAD,
+            Icons.Default.Dialpad,
+            if (currentLanguage == AppLanguage.BENGALI) "কীপ্যাড" else "Keypad"
+        ),
+        Triple(
+            AppTab.FAVORITES,
+            Icons.Default.Star,
+            if (currentLanguage == AppLanguage.BENGALI) "প্রিয়" else "Favorites"
+        ),
+        Triple(
+            AppTab.RECENTS,
+            Icons.Default.History,
+            if (currentLanguage == AppLanguage.BENGALI) "রিসেন্ট" else "Recents"
+        ),
+        Triple(
+            AppTab.CONTACTS,
+            Icons.Default.Contacts,
+            if (currentLanguage == AppLanguage.BENGALI) "কন্টাক্ট" else "Contacts"
+        ),
+        Triple(
+            AppTab.SPAM_SHIELD,
+            Icons.Default.Security,
+            if (currentLanguage == AppLanguage.BENGALI) "শিল্ড" else "Shield"
+        ),
+        Triple(
+            AppTab.ANALYTICS,
+            Icons.Default.QueryStats,
+            if (currentLanguage == AppLanguage.BENGALI) "চার্ট" else "Stats"
+        )
+    )
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useNavigationRail = maxWidth >= 600.dp
+
         Scaffold(
             modifier = Modifier.fillMaxSize(),
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -502,106 +556,146 @@ fun MainAppContent(
             )
         },
         bottomBar = {
-            NavigationBar(
-                containerColor = MaterialTheme.colorScheme.surface,
-                tonalElevation = 6.dp
-            ) {
-                val navItems = listOf(
-                    Triple(
-                        AppTab.KEYPAD,
-                        Icons.Default.Dialpad,
-                        if (currentLanguage == AppLanguage.BENGALI) "কীপ্যাড" else "Keypad"
-                    ),
-                    Triple(
-                        AppTab.RECENTS,
-                        Icons.Default.History,
-                        if (currentLanguage == AppLanguage.BENGALI) "রিসেন্ট" else "Recents"
-                    ),
-                    Triple(
-                        AppTab.CONTACTS,
-                        Icons.Default.Contacts,
-                        if (currentLanguage == AppLanguage.BENGALI) "কন্টাক্ট" else "Contacts"
-                    ),
-                    Triple(
-                        AppTab.SPAM_SHIELD,
-                        Icons.Default.Security,
-                        if (currentLanguage == AppLanguage.BENGALI) "স্প্যাম শিল্ড" else "Shield"
-                    ),
-                    Triple(
-                        AppTab.ANALYTICS,
-                        Icons.Default.QueryStats,
-                        if (currentLanguage == AppLanguage.BENGALI) "অ্যানালিটিক্স" else "Analytics"
-                    )
-                )
-
-                navItems.forEach { (tab, icon, label) ->
-                    NavigationBarItem(
-                        selected = currentTab == tab,
-                        onClick = { viewModel.selectTab(tab) },
-                        icon = {
-                            Icon(
-                                imageVector = icon,
-                                contentDescription = label,
-                                modifier = Modifier.size(24.dp)
-                            )
-                        },
-                        label = { Text(text = label, fontSize = 11.sp, fontWeight = FontWeight.Medium) },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = MaterialTheme.colorScheme.primary,
-                            selectedTextColor = MaterialTheme.colorScheme.primary,
-                            indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
-                        ),
-                        modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}")
-                    )
+            if (!useNavigationRail) {
+                NavigationBar(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 6.dp
+                ) {
+                    navItems.forEach { (tab, icon, label) ->
+                        val itemIcon = if (tab == AppTab.FAVORITES && currentTab != AppTab.FAVORITES) {
+                            Icons.Outlined.StarOutline
+                        } else {
+                            icon
+                        }
+                        NavigationBarItem(
+                            selected = currentTab == tab,
+                            onClick = { viewModel.selectTab(tab) },
+                            icon = {
+                                Icon(
+                                    imageVector = itemIcon,
+                                    contentDescription = label,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = label,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = MaterialTheme.colorScheme.primary,
+                                selectedTextColor = MaterialTheme.colorScheme.primary,
+                                indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+                            ),
+                            modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}")
+                        )
+                    }
                 }
             }
         }
     ) { innerPadding ->
-        Column(
+        Row(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // Default Dialer Banner Callout
-            if (!isDefaultDialer && !dismissDefaultBanner) {
-                DefaultDialerBanner(
-                    language = currentLanguage,
-                    onSetDefault = {
-                        val intent = DefaultDialerManager.createDefaultDialerIntent(context)
-                        defaultDialerLauncher.launch(intent)
-                    },
-                    onOpenSettings = {
-                        val intent = DefaultDialerManager.createDefaultAppsSettingsIntent(context)
-                        context.startActivity(intent)
-                    },
-                    onDismiss = { dismissDefaultBanner = true }
-                )
+            if (useNavigationRail) {
+                NavigationRail(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    modifier = Modifier.fillMaxHeight()
+                ) {
+                    navItems.forEach { (tab, icon, label) ->
+                        val itemIcon = if (tab == AppTab.FAVORITES && currentTab != AppTab.FAVORITES) {
+                            Icons.Outlined.StarOutline
+                        } else {
+                            icon
+                        }
+                        NavigationRailItem(
+                            selected = currentTab == tab,
+                            onClick = { viewModel.selectTab(tab) },
+                            icon = {
+                                Icon(
+                                    imageVector = itemIcon,
+                                    contentDescription = label,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = label,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            },
+                            colors = NavigationRailItemDefaults.colors(
+                                selectedIconColor = MaterialTheme.colorScheme.primary,
+                                selectedTextColor = MaterialTheme.colorScheme.primary,
+                                indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+                            ),
+                            modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}")
+                        )
+                    }
+                }
             }
 
-            // Missing Core Permissions Banner (Call Logs, Phone State, Contacts)
-            if (!permissionStatus.isCoreGranted && !dismissMissingPermissionsBanner) {
-                MissingPermissionsBanner(
-                    language = currentLanguage,
-                    status = permissionStatus,
-                    onRequestPermissions = { triggerCorePermissionFlow() },
-                    onDismiss = { dismissMissingPermissionsBanner = true }
-                )
-            }
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+            ) {
+                // Default Dialer Banner Callout
+                if (!isDefaultDialer && !dismissDefaultBanner) {
+                    DefaultDialerBanner(
+                        language = currentLanguage,
+                        onSetDefault = {
+                            val intent = DefaultDialerManager.createDefaultDialerIntent(context)
+                            defaultDialerLauncher.launch(intent)
+                        },
+                        onOpenSettings = {
+                            val intent = DefaultDialerManager.createDefaultAppsSettingsIntent(context)
+                            context.startActivity(intent)
+                        },
+                        onDismiss = { dismissDefaultBanner = true }
+                    )
+                }
 
-            Box(modifier = Modifier.weight(1f)) {
-                Crossfade(targetState = currentTab, label = "tab_crossfade") { tab ->
-                    when (tab) {
-                        AppTab.KEYPAD -> DialerScreen(viewModel = viewModel)
-                        AppTab.RECENTS -> RecentsScreen(
-                            viewModel = viewModel,
-                            onOpenCloudSync = { showCloudAccountDialog = true }
-                        )
-                        AppTab.CONTACTS -> ContactsScreen(viewModel = viewModel)
-                        AppTab.SPAM_SHIELD -> SpamShieldScreen(
-                            viewModel = viewModel,
-                            onNavigateToCallBlocking = { showCallBlockingScreen = true }
-                        )
-                        AppTab.ANALYTICS -> AnalyticsScreen(viewModel = viewModel)
+                // Missing Core Permissions Banner (Call Logs, Phone State, Contacts)
+                if (!permissionStatus.isCoreGranted && !dismissMissingPermissionsBanner) {
+                    MissingPermissionsBanner(
+                        language = currentLanguage,
+                        status = permissionStatus,
+                        onRequestPermissions = { triggerCorePermissionFlow() },
+                        onDismiss = { dismissMissingPermissionsBanner = true }
+                    )
+                }
+
+                Box(modifier = Modifier.weight(1f)) {
+                    Crossfade(targetState = currentTab, label = "tab_crossfade") { tab ->
+                        when (tab) {
+                            AppTab.KEYPAD -> DialerScreen(viewModel = viewModel)
+                            AppTab.FAVORITES -> FavoritesScreen(viewModel = viewModel)
+                            AppTab.RECENTS -> RecentsScreen(
+                                viewModel = viewModel,
+                                onOpenCloudSync = { showCloudAccountDialog = true },
+                                onOpenRecordingStorage = { showCallRecordingStorageScreen = true }
+                            )
+                            AppTab.CONTACTS -> ContactsScreen(
+                                viewModel = viewModel,
+                                onOpenFavoritesTab = { viewModel.selectTab(AppTab.FAVORITES) }
+                            )
+                            AppTab.SPAM_SHIELD -> SpamShieldScreen(
+                                viewModel = viewModel,
+                                onNavigateToCallBlocking = { showCallBlockingScreen = true },
+                                onNavigateToCallRecordingStorage = { showCallRecordingStorageScreen = true }
+                            )
+                            AppTab.ANALYTICS -> AnalyticsScreen(viewModel = viewModel)
+                        }
                     }
                 }
             }
@@ -616,6 +710,14 @@ fun MainAppContent(
         )
     }
 
+    // Full-screen Call Recording & Storage Manager View
+    if (showCallRecordingStorageScreen) {
+        CallRecordingStorageScreen(
+            viewModel = viewModel,
+            onNavigateBack = { showCallRecordingStorageScreen = false }
+        )
+    }
+
     // Active Call Dialog Overlay (Triggered during outgoing or answered call)
     if (activeCallState.isActive) {
         ActiveCallDialog(
@@ -627,7 +729,8 @@ fun MainAppContent(
             },
             onToggleMute = { viewModel.toggleMute() },
             onToggleSpeaker = { viewModel.toggleSpeaker() },
-            onToggleHold = { viewModel.toggleHold() }
+            onToggleHold = { viewModel.toggleHold() },
+            onToggleRecord = { viewModel.toggleActiveCallRecording() }
         )
     }
 
@@ -648,7 +751,8 @@ fun MainAppContent(
                 com.example.service.SmartInCallService.disconnectCurrentCall()
                 viewModel.blockAndRejectIncomingCall()
             },
-            onQuickSms = { msg -> viewModel.showSnackbar("SMS Sent: $msg") }
+            onQuickSms = { msg -> viewModel.showSnackbar("SMS Sent: $msg") },
+            onRetryAiLookup = { viewModel.retryIncomingAiLookup() }
         )
     }
 

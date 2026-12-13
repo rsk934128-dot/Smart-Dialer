@@ -38,6 +38,7 @@ data class ContactEntity(
     val label: String = "Mobile",
     val isFavorite: Boolean = false,
     val notes: String = "",
+    val relationshipTag: String = "",
     val avatarColorIndex: Int = 0,
     val createdAt: Long = System.currentTimeMillis()
 )
@@ -89,3 +90,50 @@ data class BlockedNumberEntity(
     val reason: String = "User Blocked",
     val blockedAt: Long = System.currentTimeMillis()
 )
+
+enum class BlockPatternType {
+    PREFIX,
+    CONTAINS,
+    SUFFIX,
+    WILDCARD,
+    SPAM_KEYWORD
+}
+
+@Entity(
+    tableName = "blocked_patterns",
+    indices = [Index(value = ["pattern"])]
+)
+data class BlockedPatternEntity(
+    @PrimaryKey(autoGenerate = true)
+    val id: Long = 0,
+    val pattern: String,
+    val patternType: BlockPatternType = BlockPatternType.PREFIX,
+    val label: String = "",
+    val reason: String = "Spam Pattern",
+    val isEnabled: Boolean = true,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "call_recordings",
+    indices = [
+        Index(value = ["callLogId"]),
+        Index(value = ["phoneNumber"]),
+        Index(value = ["timestamp"])
+    ]
+)
+data class CallRecordingEntity(
+    @PrimaryKey(autoGenerate = true)
+    val id: Long = 0,
+    val callLogId: Long? = null,
+    val phoneNumber: String,
+    val contactName: String = "",
+    val fileName: String,
+    val filePath: String,
+    val timestamp: Long = System.currentTimeMillis(),
+    val durationSeconds: Long = 0,
+    val fileSizeBytes: Long = 0,
+    val isPinned: Boolean = false
+)
+
+

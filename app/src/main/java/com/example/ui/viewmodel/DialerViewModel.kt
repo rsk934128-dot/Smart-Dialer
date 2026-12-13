@@ -10,27 +10,51 @@ import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Log
+import androidx.annotation.VisibleForTesting
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.db.AppDatabase
+import com.example.data.model.BlockPatternType
 import com.example.data.model.BlockedNumberEntity
+import com.example.data.model.BlockedPatternEntity
 import com.example.data.model.CallLogEntity
+import com.example.data.model.CallRecordingEntity
 import com.example.data.model.CallType
+import com.example.data.model.CarrierInfo
 import com.example.data.model.ContactEntity
 import com.example.data.model.SpamReportEntity
 import com.example.data.model.SpamRiskLevel
+import com.example.data.remote.AiCallerLookupService
+import com.example.data.remote.AiCallerLookupState
+import com.example.data.remote.CallerIntelligenceProvider
 import com.example.data.repository.DialerRepository
 import com.example.service.CallStateEvent
 import com.example.service.CallStateManager
+import com.example.util.CallBlockDecision
+import com.example.util.CallBlockingManager
+import com.example.util.CallRecordingManager
+import com.example.util.CallRecordingPlayer
 import com.example.util.CarrierLookupEngine
+import com.example.util.ContactGroupSection
+import com.example.util.ContactGroupingEngine
+import com.example.util.ContactGroupingMode
 import com.example.util.DefaultDialerManager
 import com.example.util.DialerPermissionsStatus
+import com.example.util.FavoritesQuickDialManager
 import com.example.util.PermissionHelper
+import com.example.util.RecordingAudioSource
+import com.example.util.RecordingPlaybackState
+import com.example.util.RecordingRetentionPolicy
+import com.example.util.RecordingStartResult
+import com.example.util.RecordingStorageStats
 import com.example.util.SimManager
 import com.example.util.SimSlotInfo
 import com.example.util.T9SearchEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -44,6 +68,7 @@ import kotlinx.coroutines.launch
 
 enum class AppTab {
     KEYPAD,
+    FAVORITES,
     RECENTS,
     CONTACTS,
     SPAM_SHIELD,
@@ -81,11 +106,23 @@ data class ActiveCallState(
     val isOnHold: Boolean = false,
     val simSlot: Int = 1,
     val simCarrierLabel: String = "",
-    val isSystemCall: Boolean = false
+    val isSystemCall: Boolean = false,
+    val aiLookupState: AiCallerLookupState = AiCallerLookupState.Idle,
+    val isRecording: Boolean = false,
+    val recordingNotice: String = ""
 )
+
+private const val VM_TAG = "DialerViewModel"
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class DialerViewModel(application: Application) : AndroidViewModel(application) {
+
+    private var callerIntelligenceProvider: CallerIntelligenceProvider = AiCallerLookupService()
+
+    @VisibleForTesting
+    internal fun setCallerIntelligenceProvider(provider: CallerIntelligenceProvider) {
+        callerIntelligenceProvider = provider
+    }
 
     private val database: AppDatabase = AppDatabase.getInstance(application, viewModelScope)
     private val repository: DialerRepository = DialerRepository(
@@ -144,6 +181,11 @@ class DialerViewModel(application: Application) : AndroidViewModel(application) 
     val activeCallState: StateFlow<ActiveCallState> = _activeCallState.asStateFlow()
 
     private var callTimerJob: Job? = null
+    private var aiLookupJob: Job? = null
+    private var manualAiLookupJob: Job? = null
+
+    private val _manualAiLookupState = MutableStateFlow<AiCallerLookupState>(AiCallerLookupState.Idle)
+    val manualAiLookupState: StateFlow<AiCallerLookupState> = _manualAiLookupState.asStateFlow()
 
     // Notifications / Snackbars
     private val _snackbarMessage = MutableStateFlow<String?>(null)
@@ -162,11 +204,42 @@ class DialerViewModel(application: Application) : AndroidViewModel(application) 
         emptyList()
     )
 
+    private val favoritesQuickDialManager = FavoritesQuickDialManager(application)
+
+    val isFavoritesCompactGrid: StateFlow<Boolean> = favoritesQuickDialManager.isCompactGrid
+
+    val orderedFavorites: StateFlow<List<ContactEntity>> = combine(
+        favorites,
+        favoritesQuickDialManager.quickDialOrderIds
+    ) { favList, orderIds ->
+        FavoritesQuickDialManager.sortFavorites(favList, orderIds)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val callLogs: StateFlow<List<CallLogEntity>> = repository.allCallLogs.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5000),
         emptyList()
     )
+
+    private val _contactGroupingMode = MutableStateFlow(ContactGroupingMode.FREQUENCY)
+    val contactGroupingMode: StateFlow<ContactGroupingMode> = _contactGroupingMode.asStateFlow()
+
+    private val _selectedRelationshipFilter = MutableStateFlow<String?>(null)
+    val selectedRelationshipFilter: StateFlow<String?> = _selectedRelationshipFilter.asStateFlow()
+
+    val groupedContactSections: StateFlow<List<ContactGroupSection>> = combine(
+        contacts,
+        callLogs,
+        _contactGroupingMode,
+        _selectedRelationshipFilter
+    ) { allContacts, allLogs, mode, relFilter ->
+        ContactGroupingEngine.groupContacts(
+            contacts = allContacts,
+            callLogs = allLogs,
+            mode = mode,
+            relationshipFilterTag = relFilter
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val spamReports: StateFlow<List<SpamReportEntity>> = repository.allSpamReports.stateIn(
         viewModelScope,
@@ -179,6 +252,38 @@ class DialerViewModel(application: Application) : AndroidViewModel(application) 
         SharingStarted.WhileSubscribed(5000),
         emptyList()
     )
+
+    val blockedPatterns: StateFlow<List<BlockedPatternEntity>> = repository.blockedPatterns.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        emptyList()
+    )
+
+    val autoBlockHighRisk: StateFlow<Boolean> = repository.callBlockingManager.autoBlockHighRisk
+    val blockHiddenNumbers: StateFlow<Boolean> = repository.callBlockingManager.blockHiddenNumbers
+
+    private val callRecordingPlayer = CallRecordingPlayer(application)
+
+    val autoRecordCalls: StateFlow<Boolean> = repository.callRecordingManager.autoRecordCalls
+    val recordingRetentionPolicy: StateFlow<RecordingRetentionPolicy> = repository.callRecordingManager.retentionPolicy
+    val recordingStorageLimitMb: StateFlow<Int> = repository.callRecordingManager.maxStorageLimitMb
+    val recordingAudioSource: StateFlow<RecordingAudioSource> = repository.callRecordingManager.audioSource
+    val isRecordingNow: StateFlow<Boolean> = repository.callRecordingManager.isRecordingNow
+
+    val recordings: StateFlow<List<CallRecordingEntity>> = repository.allRecordings.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        emptyList()
+    )
+
+    val recordingStorageStats: StateFlow<RecordingStorageStats> = combine(
+        recordings,
+        recordingStorageLimitMb
+    ) { list, limitMb ->
+        CallRecordingManager.computeStorageStats(list, limitMb)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), RecordingStorageStats())
+
+    val recordingPlaybackState: StateFlow<RecordingPlaybackState> = callRecordingPlayer.playbackState
 
     init {
         try {
@@ -269,6 +374,18 @@ class DialerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    // Live T9 search results combining keypad input and call history logs
+    val t9CallLogMatches: StateFlow<List<T9SearchEngine.T9CallLogMatchResult>> = combine(
+        _inputNumber,
+        callLogs
+    ) { query, allLogs ->
+        if (query.isEmpty()) {
+            emptyList()
+        } else {
+            T9SearchEngine.filterCallLogs(query, allLogs)
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     // Filtered call logs
     val filteredCallLogs: StateFlow<List<CallLogEntity>> = combine(
         callLogs,
@@ -284,7 +401,8 @@ class DialerViewModel(application: Application) : AndroidViewModel(application) 
                 RecentsFilter.BLOCKED -> log.type == CallType.BLOCKED || log.isSpam
             }
             val matchesSearch = if (search.isBlank()) true else {
-                log.number.contains(search, ignoreCase = true) ||
+                T9SearchEngine.matchesCallLog(search, log) ||
+                    log.number.contains(search, ignoreCase = true) ||
                     log.cachedName.contains(search, ignoreCase = true) ||
                     log.carrier.contains(search, ignoreCase = true) ||
                     "sim ${log.simSlot}".contains(search, ignoreCase = true)
@@ -483,9 +601,9 @@ class DialerViewModel(application: Application) : AndroidViewModel(application) 
             if (lookup.isBlocked) {
                 showSnackbar(
                     if (_currentLanguage.value == AppLanguage.BENGALI)
-                        "ব্লকলিস্টে থাকায় এই নাম্বারে কল করা যাচ্ছে না"
+                        "ব্লকলিস্টে থাকায় এই নাম্বারে কল করা যাচ্ছে না (${lookup.blockedReason.ifBlank { "Blocked" }})"
                     else
-                        "Call cannot be placed: Number is in blocklist"
+                        "Call blocked: ${lookup.blockedReason.ifBlank { "Number or pattern is in blocklist" }}"
                 )
                 return@launch
             }
@@ -551,6 +669,7 @@ class DialerViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         viewModelScope.launch {
             val lookup = repository.lookupNumber(number)
+            val carrierInfo = CarrierLookupEngine.lookup(number)
             val resolvedName = if (lookup.isKnownContact || lookup.isSpam) {
                 lookup.displayName
             } else {
@@ -561,6 +680,7 @@ class DialerViewModel(application: Application) : AndroidViewModel(application) 
                 ?.carrierName
                 .orEmpty()
 
+            val shouldRunAiLookup = !lookup.isKnownContact && number.isNotBlank()
             _activeCallState.value = ActiveCallState(
                 isActive = false,
                 isIncomingRinging = true,
@@ -576,8 +696,157 @@ class DialerViewModel(application: Application) : AndroidViewModel(application) 
                 durationSeconds = 0,
                 simSlot = simSlot.coerceIn(1, 2),
                 simCarrierLabel = simCarrier,
-                isSystemCall = true
+                isSystemCall = true,
+                aiLookupState = if (shouldRunAiLookup) AiCallerLookupState.Loading else AiCallerLookupState.NotNeeded
             )
+
+            if (shouldRunAiLookup) {
+                launchIncomingAiLookup(
+                    number = number,
+                    carrierInfo = carrierInfo,
+                    callerDisplayName = callerDisplayName,
+                    spamReport = lookup.spamReport,
+                    wasLocallyFlaggedSpam = lookup.isSpam
+                )
+            }
+        }
+    }
+
+    private fun launchIncomingAiLookup(
+        number: String,
+        carrierInfo: CarrierInfo,
+        callerDisplayName: String,
+        spamReport: SpamReportEntity?,
+        wasLocallyFlaggedSpam: Boolean
+    ) {
+        aiLookupJob?.cancel()
+        aiLookupJob = viewModelScope.launch {
+            _activeCallState.value = _activeCallState.value.copy(
+                aiLookupState = AiCallerLookupState.Loading
+            )
+            try {
+                val (insights, modelUsed) = callerIntelligenceProvider.identifyUnknownCaller(
+                    rawNumber = number,
+                    carrierInfo = carrierInfo,
+                    callerDisplayName = callerDisplayName,
+                    localSpamReport = spamReport
+                )
+                val current = _activeCallState.value
+                if (current.number != number || (!current.isIncomingRinging && !current.isActive)) {
+                    return@launch
+                }
+
+                val updatedCallerName = if (!wasLocallyFlaggedSpam && callerDisplayName.isBlank()) {
+                    insights.suggestedName
+                } else {
+                    current.callerName
+                }
+                val detectedAiRisk = insights.riskLevel != SpamRiskLevel.SAFE
+                _activeCallState.value = current.copy(
+                    callerName = updatedCallerName,
+                    isSpam = current.isSpam || detectedAiRisk,
+                    spamCategory = current.spamCategory.ifBlank { insights.callerCategory },
+                    riskLevel = if (current.riskLevel == SpamRiskLevel.SAFE) insights.riskLevel else current.riskLevel,
+                    aiLookupState = AiCallerLookupState.Success(insights, modelUsed)
+                )
+            } catch (e: TimeoutCancellationException) {
+                Log.e(VM_TAG, "Firebase AI caller lookup timed out for $number", e)
+                if (_activeCallState.value.number == number) {
+                    _activeCallState.value = _activeCallState.value.copy(
+                        aiLookupState = AiCallerLookupState.Error(
+                            "AI caller lookup timed out. Tap Retry to query again."
+                        )
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(VM_TAG, "Firebase AI caller lookup failed for $number", e)
+                if (_activeCallState.value.number == number) {
+                    _activeCallState.value = _activeCallState.value.copy(
+                        aiLookupState = AiCallerLookupState.Error(
+                            e.localizedMessage ?: "AI caller lookup failed."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun retryIncomingAiLookup() {
+        val current = _activeCallState.value
+        if (current.number.isBlank()) return
+        val carrierInfo = CarrierLookupEngine.lookup(current.number)
+        launchIncomingAiLookup(
+            number = current.number,
+            carrierInfo = carrierInfo,
+            callerDisplayName = "",
+            spamReport = null,
+            wasLocallyFlaggedSpam = current.isSpam
+        )
+    }
+
+    fun simulateUnknownAiIncomingCall(number: String = "+880 9612-884422") {
+        val carrier = CarrierLookupEngine.lookup(number)
+        val slot = _selectedSimSlot.value
+        val simCarrier = _availableSims.value.firstOrNull { it.slotNumber == slot }?.carrierName.orEmpty()
+        _activeCallState.value = ActiveCallState(
+            isActive = false,
+            isIncomingRinging = true,
+            isCallAnswered = false,
+            callerName = CarrierLookupEngine.formatDisplayNumber(number),
+            number = number,
+            carrier = carrier.name,
+            location = if (carrier.circle.isNotEmpty()) carrier.circle else carrier.country,
+            isSpam = false,
+            spamCategory = "",
+            spamReportsCount = 0,
+            riskLevel = SpamRiskLevel.SAFE,
+            durationSeconds = 0,
+            simSlot = slot,
+            simCarrierLabel = simCarrier,
+            isSystemCall = false,
+            aiLookupState = AiCallerLookupState.Loading
+        )
+        launchIncomingAiLookup(
+            number = number,
+            carrierInfo = carrier,
+            callerDisplayName = "",
+            spamReport = null,
+            wasLocallyFlaggedSpam = false
+        )
+    }
+
+    fun runManualAiCallerLookup(rawNumber: String) {
+        val trimmed = rawNumber.trim()
+        if (trimmed.isBlank()) return
+        manualAiLookupJob?.cancel()
+        manualAiLookupJob = viewModelScope.launch {
+            _manualAiLookupState.value = AiCallerLookupState.Loading
+            try {
+                val localLookup = repository.lookupNumber(trimmed)
+                val carrier = CarrierLookupEngine.lookup(trimmed)
+                val cnam = if (localLookup.isKnownContact) localLookup.displayName else ""
+                val (insights, modelUsed) = callerIntelligenceProvider.identifyUnknownCaller(
+                    rawNumber = trimmed,
+                    carrierInfo = carrier,
+                    callerDisplayName = cnam,
+                    localSpamReport = localLookup.spamReport
+                )
+                _manualAiLookupState.value = AiCallerLookupState.Success(insights, modelUsed)
+            } catch (e: TimeoutCancellationException) {
+                Log.e(VM_TAG, "Manual Firebase AI lookup timed out for $trimmed", e)
+                _manualAiLookupState.value = AiCallerLookupState.Error(
+                    "AI caller lookup timed out. Please try again."
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(VM_TAG, "Manual Firebase AI lookup failed for $trimmed", e)
+                _manualAiLookupState.value = AiCallerLookupState.Error(
+                    e.localizedMessage ?: "AI caller lookup failed."
+                )
+            }
         }
     }
 
@@ -607,7 +876,8 @@ class DialerViewModel(application: Application) : AndroidViewModel(application) 
             durationSeconds = 0,
             simSlot = slot,
             simCarrierLabel = simCarrier,
-            isSystemCall = false
+            isSystemCall = false,
+            aiLookupState = AiCallerLookupState.NotNeeded
         )
     }
 
@@ -631,10 +901,69 @@ class DialerViewModel(application: Application) : AndroidViewModel(application) 
             durationSeconds = 0
         )
         startCallTimer()
+        if (repository.callRecordingManager.isAutoRecordEnabled()) {
+            startActiveCallRecording(
+                number = current.number,
+                callerName = current.callerName,
+                isAuto = true
+            )
+        }
     }
 
     fun acceptIncomingCall() {
         onCallAnswered()
+    }
+
+    fun toggleActiveCallRecording() {
+        val current = _activeCallState.value
+        if (!current.isActive) return
+        if (current.isRecording) {
+            val saved = repository.callRecordingManager.stopRecording(
+                fallbackDurationSeconds = current.durationSeconds
+            )
+            _activeCallState.value = _activeCallState.value.copy(
+                isRecording = false,
+                recordingNotice = if (saved != null) "Recording saved" else ""
+            )
+            if (saved != null) {
+                viewModelScope.launch {
+                    repository.saveRecording(saved)
+                }
+            }
+        } else {
+            startActiveCallRecording(
+                number = current.number,
+                callerName = current.callerName,
+                isAuto = false
+            )
+        }
+    }
+
+    private fun startActiveCallRecording(
+        number: String,
+        callerName: String,
+        isAuto: Boolean
+    ) {
+        when (val res = repository.callRecordingManager.startRecording(number, callerName)) {
+            is RecordingStartResult.Started -> {
+                _activeCallState.value = _activeCallState.value.copy(
+                    isRecording = true,
+                    recordingNotice = if (isAuto) "Auto-recording active" else "Recording active"
+                )
+            }
+            RecordingStartResult.PermissionMissing -> {
+                _activeCallState.value = _activeCallState.value.copy(
+                    isRecording = false,
+                    recordingNotice = "Mic permission required for recording"
+                )
+            }
+            is RecordingStartResult.Failed -> {
+                _activeCallState.value = _activeCallState.value.copy(
+                    isRecording = false,
+                    recordingNotice = res.reason
+                )
+            }
+        }
     }
 
     fun declineIncomingCall() {
@@ -692,12 +1021,18 @@ class DialerViewModel(application: Application) : AndroidViewModel(application) 
     fun endActiveCall() {
         val current = _activeCallState.value
         val duration = current.durationSeconds
+        val capturedRecording = if (current.isRecording || repository.callRecordingManager.isRecordingNow.value) {
+            repository.callRecordingManager.stopRecording(fallbackDurationSeconds = duration)
+        } else {
+            null
+        }
         viewModelScope.launch {
+            var linkedCallLogId: Long? = null
             if (current.isSystemCall && repository.hasCallLogPermission()) {
                 delay(700)
                 val synced = repository.syncDeviceCallLogsIfAvailable()
                 if (synced == 0 && current.number.isNotBlank()) {
-                    repository.logCall(
+                    linkedCallLogId = repository.logCall(
                         number = current.number,
                         cachedName = current.callerName,
                         type = if (duration > 0) CallType.OUTGOING else CallType.MISSED,
@@ -710,7 +1045,7 @@ class DialerViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             } else if (current.number.isNotBlank()) {
-                repository.logCall(
+                linkedCallLogId = repository.logCall(
                     number = current.number,
                     cachedName = current.callerName,
                     type = if (duration > 0) CallType.OUTGOING else CallType.MISSED,
@@ -722,6 +1057,9 @@ class DialerViewModel(application: Application) : AndroidViewModel(application) 
                     simSlot = current.simSlot
                 )
             }
+            if (capturedRecording != null) {
+                repository.saveRecording(capturedRecording.copy(callLogId = linkedCallLogId))
+            }
         }
         dismissCall()
         showSnackbar(
@@ -731,8 +1069,20 @@ class DialerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun dismissCall() {
+        if (repository.callRecordingManager.isRecordingNow.value) {
+            val saved = repository.callRecordingManager.stopRecording(
+                fallbackDurationSeconds = _activeCallState.value.durationSeconds
+            )
+            if (saved != null) {
+                viewModelScope.launch {
+                    repository.saveRecording(saved)
+                }
+            }
+        }
         callTimerJob?.cancel()
         callTimerJob = null
+        aiLookupJob?.cancel()
+        aiLookupJob = null
         _activeCallState.value = ActiveCallState()
     }
 
@@ -767,30 +1117,114 @@ class DialerViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
-    // Contact Management
-    fun createContact(name: String, number: String, email: String = "", company: String = "") {
+    // Contact Management & Grouping
+    fun setContactGroupingMode(mode: ContactGroupingMode) {
+        _contactGroupingMode.value = mode
+        if (mode != ContactGroupingMode.RELATIONSHIP) {
+            _selectedRelationshipFilter.value = null
+        }
+    }
+
+    fun setRelationshipFilter(tag: String?) {
+        _selectedRelationshipFilter.value = tag
+    }
+
+    fun updateContactRelationshipTag(contact: ContactEntity, tag: String) {
+        val cleaned = tag.trim()
+        viewModelScope.launch {
+            repository.updateContact(contact.copy(relationshipTag = cleaned))
+            val resolved = ContactGroupingEngine.resolveRelationshipTag(contact.copy(relationshipTag = cleaned))
+            showSnackbar(
+                if (_currentLanguage.value == AppLanguage.BENGALI)
+                    "${contact.name} — $resolved হিসেবে ট্যাগ করা হয়েছে"
+                else
+                    "Tagged ${contact.name} as $resolved"
+            )
+        }
+    }
+
+    fun createContact(
+        name: String,
+        number: String,
+        email: String = "",
+        company: String = "",
+        isFavorite: Boolean = false,
+        relationshipTag: String = ""
+    ) {
         viewModelScope.launch {
             val newContact = ContactEntity(
                 name = name.trim(),
                 phoneNumber = number.trim(),
                 email = email.trim(),
                 company = company.trim(),
+                isFavorite = isFavorite,
+                relationshipTag = relationshipTag.trim(),
                 avatarColorIndex = (0..7).random()
             )
-            repository.addContact(newContact)
-            showSnackbar("Contact saved: $name")
+            val insertedId = repository.addContact(newContact)
+            if (isFavorite) {
+                favoritesQuickDialManager.ensureContactInOrder(insertedId)
+            }
+            showSnackbar(
+                if (isFavorite) "Added to favorites: $name" else "Contact saved: $name"
+            )
         }
     }
 
     fun toggleFavorite(contact: ContactEntity) {
+        val nextFavorite = !contact.isFavorite
         viewModelScope.launch {
-            repository.updateContact(contact.copy(isFavorite = !contact.isFavorite))
+            repository.updateContact(contact.copy(isFavorite = nextFavorite))
+            if (nextFavorite) {
+                favoritesQuickDialManager.ensureContactInOrder(contact.id)
+            } else {
+                favoritesQuickDialManager.removeContactFromOrder(contact.id)
+            }
         }
+    }
+
+    fun setContactFavorite(contact: ContactEntity, isFavorite: Boolean) {
+        if (contact.isFavorite == isFavorite) return
+        viewModelScope.launch {
+            repository.updateContact(contact.copy(isFavorite = isFavorite))
+            if (isFavorite) {
+                favoritesQuickDialManager.ensureContactInOrder(contact.id)
+                showSnackbar(
+                    if (_currentLanguage.value == AppLanguage.BENGALI)
+                        "${contact.name} প্রিয় তালিকায় যুক্ত হয়েছে"
+                    else
+                        "${contact.name} added to Favorites"
+                )
+            } else {
+                favoritesQuickDialManager.removeContactFromOrder(contact.id)
+                showSnackbar(
+                    if (_currentLanguage.value == AppLanguage.BENGALI)
+                        "${contact.name} প্রিয় তালিকা থেকে সরানো হয়েছে"
+                    else
+                        "${contact.name} removed from Favorites"
+                )
+            }
+        }
+    }
+
+    fun toggleFavoritesGridDensity() {
+        favoritesQuickDialManager.toggleCompactGrid()
+    }
+
+    fun moveFavoriteOrder(contactId: Long, delta: Int) {
+        val currentIds = orderedFavorites.value.map { it.id }
+        favoritesQuickDialManager.moveContact(contactId, delta, currentIds)
+    }
+
+    fun pinFavoriteFirst(contactId: Long) {
+        val currentIds = orderedFavorites.value.map { it.id }
+        favoritesQuickDialManager.pinContactFirst(contactId, currentIds)
     }
 
     fun deleteContact(contact: ContactEntity) {
         viewModelScope.launch {
             repository.deleteContact(contact)
+            favoritesQuickDialManager.removeContactFromOrder(contact.id)
             showSnackbar("Contact removed: ${contact.name}")
         }
     }
@@ -799,15 +1233,84 @@ class DialerViewModel(application: Application) : AndroidViewModel(application) 
     fun blockNumber(number: String, name: String = "", reason: String = "Manual Block") {
         viewModelScope.launch {
             repository.blockNumber(number, name, reason)
-            showSnackbar("Number blocked: $number")
+            showSnackbar(
+                if (_currentLanguage.value == AppLanguage.BENGALI) "নম্বর ব্লক করা হয়েছে: $number"
+                else "Number blocked: $number"
+            )
         }
     }
 
     fun unblockNumber(number: String) {
         viewModelScope.launch {
             repository.unblockNumber(number)
-            showSnackbar("Unblocked $number")
+            showSnackbar(
+                if (_currentLanguage.value == AppLanguage.BENGALI) "আনব্লক করা হয়েছে: $number"
+                else "Unblocked $number"
+            )
         }
+    }
+
+    fun addBlockedPattern(
+        pattern: String,
+        patternType: BlockPatternType,
+        label: String = "",
+        reason: String = "Spam Pattern"
+    ) {
+        if (pattern.isBlank()) return
+        viewModelScope.launch {
+            repository.addBlockedPattern(
+                pattern = pattern,
+                patternType = patternType,
+                label = label,
+                reason = reason
+            )
+            showSnackbar(
+                if (_currentLanguage.value == AppLanguage.BENGALI) "স্প্যাম প্যাটার্ন যুক্ত হয়েছে: $pattern"
+                else "Spam pattern added: $pattern"
+            )
+        }
+    }
+
+    fun toggleBlockedPattern(pattern: BlockedPatternEntity) {
+        viewModelScope.launch {
+            repository.toggleBlockedPattern(pattern)
+        }
+    }
+
+    fun deleteBlockedPattern(pattern: BlockedPatternEntity) {
+        viewModelScope.launch {
+            repository.deleteBlockedPattern(pattern.id)
+            showSnackbar(
+                if (_currentLanguage.value == AppLanguage.BENGALI) "প্যাটার্ন মুছে ফেলা হয়েছে: ${pattern.pattern}"
+                else "Removed pattern: ${pattern.pattern}"
+            )
+        }
+    }
+
+    fun setAutoBlockHighRisk(enabled: Boolean) {
+        repository.callBlockingManager.setAutoBlockHighRisk(enabled)
+    }
+
+    fun setBlockHiddenNumbers(enabled: Boolean) {
+        repository.callBlockingManager.setBlockHiddenNumbers(enabled)
+    }
+
+    fun testCallBlockingRule(number: String, callerName: String = ""): CallBlockDecision {
+        val matchedSpam = spamReports.value.firstOrNull { spam ->
+            val spamVariants = CallBlockingManager.normalizeNumberVariants(spam.number)
+            val queryVariants = CallBlockingManager.normalizeNumberVariants(number)
+            spamVariants.any { sv -> queryVariants.any { qv -> sv == qv } } ||
+                (callerName.isNotBlank() && spam.reportedName.equals(callerName.trim(), ignoreCase = true))
+        }
+        return CallBlockingManager.evaluateCall(
+            rawNumber = number,
+            callerName = callerName,
+            blockedNumbers = blockedNumbers.value,
+            patterns = blockedPatterns.value,
+            spamReport = matchedSpam,
+            autoBlockHighRisk = autoBlockHighRisk.value,
+            blockHiddenNumbers = blockHiddenNumbers.value
+        )
     }
 
     fun reportSpamNumber(number: String, name: String, category: String, notes: String = "") {
@@ -842,6 +1345,127 @@ class DialerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun setAutoRecordCalls(enabled: Boolean) {
+        repository.callRecordingManager.setAutoRecordCalls(enabled)
+        _permissionStatus.value = PermissionHelper.checkStatus(getApplication())
+    }
+
+    fun setRecordingRetentionPolicy(policy: RecordingRetentionPolicy) {
+        repository.callRecordingManager.setRetentionPolicy(policy)
+        viewModelScope.launch {
+            val cleaned = repository.cleanupRecordingsByPolicy()
+            if (cleaned > 0) {
+                showSnackbar("Cleaned up $cleaned expired recording(s)")
+            }
+        }
+    }
+
+    fun setRecordingStorageLimitMb(limitMb: Int) {
+        repository.callRecordingManager.setMaxStorageLimitMb(limitMb)
+        viewModelScope.launch {
+            val cleaned = repository.cleanupRecordingsByPolicy()
+            if (cleaned > 0) {
+                showSnackbar("Trimmed $cleaned older recording(s) to fit limit")
+            }
+        }
+    }
+
+    fun setRecordingAudioSource(source: RecordingAudioSource) {
+        repository.callRecordingManager.setAudioSource(source)
+    }
+
+    fun toggleRecordingPin(recording: CallRecordingEntity) {
+        viewModelScope.launch {
+            repository.toggleRecordingPin(recording)
+        }
+    }
+
+    fun deleteRecording(recording: CallRecordingEntity) {
+        if (recordingPlaybackState.value.activeRecordingId == recording.id) {
+            callRecordingPlayer.stop()
+        }
+        viewModelScope.launch {
+            repository.deleteRecording(recording)
+            showSnackbar(
+                if (_currentLanguage.value == AppLanguage.BENGALI) "কল রেকর্ডিং মুছে ফেলা হয়েছে"
+                else "Call recording deleted"
+            )
+        }
+    }
+
+    fun cleanupUnpinnedRecordings() {
+        callRecordingPlayer.stop()
+        viewModelScope.launch {
+            val removed = repository.deleteUnpinnedRecordings()
+            showSnackbar(
+                if (_currentLanguage.value == AppLanguage.BENGALI) "$removed টি আনপিন করা রেকর্ডিং মুছে ফেলা হয়েছে"
+                else "Removed $removed unpinned recording(s)"
+            )
+        }
+    }
+
+    fun deleteAllRecordings() {
+        callRecordingPlayer.stop()
+        viewModelScope.launch {
+            val removed = repository.deleteAllRecordings()
+            showSnackbar(
+                if (_currentLanguage.value == AppLanguage.BENGALI) "$removed টি রেকর্ডিং মুছে ফেলা হয়েছে"
+                else "Cleared $removed recording(s)"
+            )
+        }
+    }
+
+    fun toggleRecordingPlayback(recording: CallRecordingEntity) {
+        callRecordingPlayer.togglePlayPause(recording, viewModelScope)
+    }
+
+    fun seekRecordingPlayback(positionMs: Long) {
+        callRecordingPlayer.seekTo(positionMs)
+    }
+
+    fun skipRecordingPlaybackBy(deltaMs: Long) {
+        callRecordingPlayer.skipBy(deltaMs)
+    }
+
+    fun cycleRecordingPlaybackSpeed() {
+        callRecordingPlayer.cyclePlaybackSpeed()
+    }
+
+    fun toggleRecordingSpeaker() {
+        callRecordingPlayer.toggleAudioOutput()
+    }
+
+    fun stopRecordingPlayback() {
+        callRecordingPlayer.stop()
+    }
+
+    fun shareRecording(context: Context, recording: CallRecordingEntity) {
+        try {
+            val file = java.io.File(recording.filePath)
+            if (!file.exists()) {
+                showSnackbar("Recording file not found on device")
+                return
+            }
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file
+            )
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "audio/mp4"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "Call recording - ${recording.contactName.ifBlank { recording.phoneNumber }}")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(shareIntent, "Share Call Recording").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(chooser)
+        } catch (_: Exception) {
+            showSnackbar("Unable to share recording")
+        }
+    }
+
     fun showSnackbar(message: String) {
         _snackbarMessage.value = message
     }
@@ -854,6 +1478,12 @@ class DialerViewModel(application: Application) : AndroidViewModel(application) 
         super.onCleared()
         toneGenerator?.release()
         toneGenerator = null
+        if (repository.callRecordingManager.isRecordingNow.value) {
+            repository.callRecordingManager.stopRecording()
+        }
+        callRecordingPlayer.stop()
         callTimerJob?.cancel()
+        aiLookupJob?.cancel()
+        manualAiLookupJob?.cancel()
     }
 }

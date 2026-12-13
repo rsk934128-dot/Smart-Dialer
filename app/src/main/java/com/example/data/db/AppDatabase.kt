@@ -7,8 +7,11 @@ import androidx.room.RoomDatabase
 import androidx.room.TypeConverters
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.example.data.model.BlockPatternType
 import com.example.data.model.BlockedNumberEntity
+import com.example.data.model.BlockedPatternEntity
 import com.example.data.model.CallLogEntity
+import com.example.data.model.CallRecordingEntity
 import com.example.data.model.CallType
 import com.example.data.model.ContactEntity
 import com.example.data.model.SpamReportEntity
@@ -22,9 +25,11 @@ import kotlinx.coroutines.launch
         ContactEntity::class,
         CallLogEntity::class,
         SpamReportEntity::class,
-        BlockedNumberEntity::class
+        BlockedNumberEntity::class,
+        BlockedPatternEntity::class,
+        CallRecordingEntity::class
     ],
-    version = 2,
+    version = 5,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -46,6 +51,55 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS blocked_patterns (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        pattern TEXT NOT NULL,
+                        patternType TEXT NOT NULL,
+                        label TEXT NOT NULL,
+                        reason TEXT NOT NULL,
+                        isEnabled INTEGER NOT NULL,
+                        createdAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_blocked_patterns_pattern ON blocked_patterns(pattern)")
+            }
+        }
+
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS call_recordings (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        callLogId INTEGER,
+                        phoneNumber TEXT NOT NULL,
+                        contactName TEXT NOT NULL,
+                        fileName TEXT NOT NULL,
+                        filePath TEXT NOT NULL,
+                        timestamp INTEGER NOT NULL,
+                        durationSeconds INTEGER NOT NULL,
+                        fileSizeBytes INTEGER NOT NULL,
+                        isPinned INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_call_recordings_callLogId ON call_recordings(callLogId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_call_recordings_phoneNumber ON call_recordings(phoneNumber)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_call_recordings_timestamp ON call_recordings(timestamp)")
+            }
+        }
+
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE contacts ADD COLUMN relationshipTag TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun getInstance(context: Context, scope: CoroutineScope): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -53,7 +107,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "smart_dialer_db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .addCallback(object : Callback() {
                         override fun onCreate(db: SupportSQLiteDatabase) {
@@ -81,6 +135,7 @@ abstract class AppDatabase : RoomDatabase() {
                     label = "Work",
                     isFavorite = true,
                     notes = "Lead Architect & AI Engineer",
+                    relationshipTag = "Work",
                     avatarColorIndex = 0
                 ),
                 ContactEntity(
@@ -91,6 +146,7 @@ abstract class AppDatabase : RoomDatabase() {
                     label = "Mobile",
                     isFavorite = true,
                     notes = "Founder & Tech Pioneer",
+                    relationshipTag = "VIP",
                     avatarColorIndex = 1
                 ),
                 ContactEntity(
@@ -101,6 +157,7 @@ abstract class AppDatabase : RoomDatabase() {
                     label = "Mobile",
                     isFavorite = true,
                     notes = "Telecom Protocol Lead",
+                    relationshipTag = "Work",
                     avatarColorIndex = 2
                 ),
                 ContactEntity(
@@ -111,6 +168,7 @@ abstract class AppDatabase : RoomDatabase() {
                     label = "Work",
                     isFavorite = false,
                     notes = "Consultant Physician",
+                    relationshipTag = "Medical",
                     avatarColorIndex = 3
                 ),
                 ContactEntity(
@@ -121,6 +179,7 @@ abstract class AppDatabase : RoomDatabase() {
                     label = "Personal",
                     isFavorite = true,
                     notes = "UI/UX Designer",
+                    relationshipTag = "Friends",
                     avatarColorIndex = 4
                 ),
                 ContactEntity(
@@ -131,6 +190,7 @@ abstract class AppDatabase : RoomDatabase() {
                     label = "Work",
                     isFavorite = false,
                     notes = "Infrastructure Engineer",
+                    relationshipTag = "Work",
                     avatarColorIndex = 5
                 ),
                 ContactEntity(
@@ -141,6 +201,7 @@ abstract class AppDatabase : RoomDatabase() {
                     label = "Mobile",
                     isFavorite = false,
                     notes = "Legal Advisor",
+                    relationshipTag = "Business",
                     avatarColorIndex = 6
                 ),
                 ContactEntity(
@@ -151,6 +212,7 @@ abstract class AppDatabase : RoomDatabase() {
                     label = "International",
                     isFavorite = false,
                     notes = "San Francisco Partner",
+                    relationshipTag = "Business",
                     avatarColorIndex = 7
                 )
             )
@@ -230,6 +292,26 @@ abstract class AppDatabase : RoomDatabase() {
                     number = "+880 1300-889900",
                     name = "Fake Courier Parcel Delivery",
                     reason = "Phishing Fraud"
+                )
+            )
+
+            // Default spam pattern rules
+            dao.insertBlockedPattern(
+                BlockedPatternEntity(
+                    pattern = "096*",
+                    patternType = BlockPatternType.PREFIX,
+                    label = "VoIP Promo Prefix (096)",
+                    reason = "Telemarketer / Sales",
+                    isEnabled = true
+                )
+            )
+            dao.insertBlockedPattern(
+                BlockedPatternEntity(
+                    pattern = "Fake Bank",
+                    patternType = BlockPatternType.SPAM_KEYWORD,
+                    label = "Banking Impersonation Keyword",
+                    reason = "Scammer / Fraud",
+                    isEnabled = true
                 )
             )
 

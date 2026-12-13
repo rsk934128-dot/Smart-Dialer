@@ -24,11 +24,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Dialpad
+import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
@@ -78,7 +80,8 @@ fun ActiveCallDialog(
     onEndCall: () -> Unit,
     onToggleMute: () -> Unit,
     onToggleSpeaker: () -> Unit,
-    onToggleHold: () -> Unit
+    onToggleHold: () -> Unit,
+    onToggleRecord: () -> Unit = {}
 ) {
     var showInCallKeypad by remember { mutableStateOf(false) }
     var inCallDtmfText by remember { mutableStateOf("") }
@@ -265,6 +268,41 @@ fun ActiveCallDialog(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
                         )
                     }
+
+                    if (callState.isRecording || callState.recordingNotice.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (callState.isRecording) SpamRed.copy(alpha = 0.22f) else Navy900,
+                            modifier = Modifier.testTag("active_call_recording_badge")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                            ) {
+                                if (callState.isRecording) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .scale(pulseScale)
+                                            .clip(CircleShape)
+                                            .background(SpamRed)
+                                    )
+                                }
+                                Text(
+                                    text = if (callState.isRecording) {
+                                        if (language == AppLanguage.BENGALI) "REC • কল রেকর্ড হচ্ছে" else "REC • Recording Call"
+                                    } else {
+                                        callState.recordingNotice
+                                    },
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (callState.isRecording) Color(0xFFFCA5A5) else Color(0xFF94A3B8)
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // In-Call Keypad display if toggled
@@ -369,6 +407,17 @@ fun ActiveCallDialog(
                             isActive = callState.isOnHold,
                             onClick = onToggleHold,
                             testTag = "incall_hold"
+                        )
+                        InCallControlButton(
+                            icon = if (callState.isRecording) Icons.Default.Stop else Icons.Default.FiberManualRecord,
+                            label = if (language == AppLanguage.BENGALI) {
+                                if (callState.isRecording) "রেকর্ড বন্ধ" else "রেকর্ড"
+                            } else {
+                                if (callState.isRecording) "Stop Rec" else "Record"
+                            },
+                            isActive = callState.isRecording,
+                            onClick = onToggleRecord,
+                            testTag = "incall_record"
                         )
                         InCallControlButton(
                             icon = Icons.Default.RecordVoiceOver,

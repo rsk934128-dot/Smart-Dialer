@@ -58,6 +58,15 @@ object T9SearchEngine {
         val score: Int = 0
     )
 
+    data class T9CallLogMatchResult(
+        val callLog: com.example.data.model.CallLogEntity,
+        val matchType: MatchType,
+        val matchedSubtext: String = "",
+        val matchedNameIndices: Set<Int> = emptySet(),
+        val matchedNumberRange: IntRange? = null,
+        val score: Int = 0
+    )
+
     enum class MatchType {
         NAME,
         NUMBER
@@ -105,6 +114,63 @@ object T9SearchEngine {
         }
 
         return results.sortedByDescending { it.score }
+    }
+
+    fun filterCallLogs(
+        query: String,
+        callLogs: List<com.example.data.model.CallLogEntity>
+    ): List<T9CallLogMatchResult> {
+        val cleanQuery = query.trim()
+        if (cleanQuery.isEmpty()) {
+            return callLogs.map { T9CallLogMatchResult(it, MatchType.NAME) }
+        }
+
+        val normalizedDigitQuery = cleanQuery.filter { it.isDigit() || it == '+' }
+        val results = mutableListOf<T9CallLogMatchResult>()
+
+        for (log in callLogs) {
+            val nameMatch = findNameMatch(cleanQuery, log.cachedName)
+            val numberMatchRange = findPhoneNumberMatch(cleanQuery, normalizedDigitQuery, log.number)
+
+            if (nameMatch != null) {
+                results.add(
+                    T9CallLogMatchResult(
+                        callLog = log,
+                        matchType = MatchType.NAME,
+                        matchedSubtext = cleanQuery,
+                        matchedNameIndices = nameMatch.first,
+                        matchedNumberRange = numberMatchRange,
+                        score = nameMatch.second
+                    )
+                )
+                continue
+            }
+
+            if (numberMatchRange != null) {
+                results.add(
+                    T9CallLogMatchResult(
+                        callLog = log,
+                        matchType = MatchType.NUMBER,
+                        matchedSubtext = cleanQuery,
+                        matchedNumberRange = numberMatchRange,
+                        score = if (numberMatchRange.first == 0) 60 else 40
+                    )
+                )
+            }
+        }
+
+        return results.sortedWith(
+            compareByDescending<T9CallLogMatchResult> { it.score }
+                .thenByDescending { it.callLog.timestamp }
+        )
+    }
+
+    fun matchesCallLog(query: String, log: com.example.data.model.CallLogEntity): Boolean {
+        val cleanQuery = query.trim()
+        if (cleanQuery.isEmpty()) return true
+        val normalizedDigitQuery = cleanQuery.filter { it.isDigit() || it == '+' }
+        return findNameMatch(cleanQuery, log.cachedName) != null ||
+            findPhoneNumberMatch(cleanQuery, normalizedDigitQuery, log.number) != null
     }
 
     private fun findNameMatch(query: String, name: String): Pair<Set<Int>, Int>? {

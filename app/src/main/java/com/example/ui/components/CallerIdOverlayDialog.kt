@@ -19,8 +19,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Message
 import androidx.compose.material.icons.filled.Block
@@ -71,7 +73,8 @@ fun CallerIdOverlayDialog(
     onAccept: () -> Unit,
     onDecline: () -> Unit,
     onBlockAndReport: () -> Unit,
-    onQuickSms: (String) -> Unit
+    onQuickSms: (String) -> Unit,
+    onRetryAiLookup: (() -> Unit)? = null
 ) {
     var showSmsOptions by remember { mutableStateOf(false) }
 
@@ -109,11 +112,17 @@ fun CallerIdOverlayDialog(
         ) {
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 32.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.SpaceBetween
+                    .fillMaxSize()
+                    .padding(vertical = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
                 // Header / Caller ID badge
                 Surface(
                     shape = RoundedCornerShape(30.dp),
@@ -281,7 +290,19 @@ fun CallerIdOverlayDialog(
                     }
                 }
 
-                Spacer(modifier = Modifier.weight(1f))
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // Real-time Firebase AI Caller Intelligence Card (for unknown numbers)
+                AiCallerInsightsCard(
+                    state = callState.aiLookupState,
+                    language = language,
+                    darkOverlayStyle = true,
+                    onRetry = onRetryAiLookup,
+                    modifier = Modifier.fillMaxWidth(0.95f)
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+                }
 
                 // Quick SMS template selector dialog/row
                 if (showSmsOptions) {

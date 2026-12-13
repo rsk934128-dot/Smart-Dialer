@@ -19,7 +19,8 @@ data class DialerPermissionsStatus(
     val hasCallPhone: Boolean = false,
     val hasContacts: Boolean = false,
     val hasWriteContacts: Boolean = false,
-    val hasNotifications: Boolean = true
+    val hasNotifications: Boolean = true,
+    val hasRecordAudio: Boolean = false
 ) {
     val isPhoneGroupGranted: Boolean
         get() = hasPhoneState && hasCallPhone
@@ -85,6 +86,10 @@ object PermissionHelper {
         Manifest.permission.WRITE_CONTACTS
     )
 
+    fun hasRecordAudioPermission(context: Context): Boolean {
+        return isGranted(context, Manifest.permission.RECORD_AUDIO)
+    }
+
     fun isGranted(context: Context, permission: String): Boolean {
         return ContextCompat.checkSelfPermission(
             context,
@@ -111,7 +116,8 @@ object PermissionHelper {
             hasCallPhone = isGranted(context, Manifest.permission.CALL_PHONE),
             hasContacts = isGranted(context, Manifest.permission.READ_CONTACTS),
             hasWriteContacts = isGranted(context, Manifest.permission.WRITE_CONTACTS),
-            hasNotifications = notificationsGranted
+            hasNotifications = notificationsGranted,
+            hasRecordAudio = isGranted(context, Manifest.permission.RECORD_AUDIO)
         )
     }
 

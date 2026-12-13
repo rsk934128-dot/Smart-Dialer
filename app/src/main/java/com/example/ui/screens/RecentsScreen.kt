@@ -18,13 +18,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Message
 import androidx.compose.material.icons.automirrored.filled.PhoneMissed
-import androidx.compose.material.icons.filled.Block
-import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.ClearAll
 import androidx.compose.material.icons.filled.CloudDownload
-import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
@@ -53,24 +50,26 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.CallLogEntity
 import com.example.ui.components.CallLogCard
+import com.example.ui.components.CallLogDetailsDialog
 import com.example.ui.components.FilterChipRow
 import com.example.ui.components.PermissionRationaleDialog
-import com.example.ui.theme.CallGreen
 import com.example.ui.theme.SpamRed
 import com.example.ui.viewmodel.AppLanguage
 import com.example.ui.viewmodel.DialerViewModel
+import com.example.util.CallRecordingManager
 import com.example.util.PermissionHelper
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 @Composable
 fun RecentsScreen(
     viewModel: DialerViewModel,
     onOpenCloudSync: (() -> Unit)? = null,
+    onOpenRecordingStorage: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val logs by viewModel.filteredCallLogs.collectAsState()
+    val recordings by viewModel.recordings.collectAsState()
+    val playbackState by viewModel.recordingPlaybackState.collectAsState()
+    val autoRecordCalls by viewModel.autoRecordCalls.collectAsState()
     val selectedFilter by viewModel.recentsFilter.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
     val language by viewModel.currentLanguage.collectAsState()
@@ -126,7 +125,20 @@ fun RecentsScreen(
                     .testTag("search_recents_input")
             )
 
-            Spacer(modifier = Modifier.width(8.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+
+            if (onOpenRecordingStorage != null) {
+                IconButton(
+                    onClick = onOpenRecordingStorage,
+                    modifier = Modifier.testTag("btn_recents_recording_storage")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.GraphicEq,
+                        contentDescription = "Call Recording Storage",
+                        tint = if (autoRecordCalls) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
 
             IconButton(
                 onClick = { showClearConfirmDialog = true },
@@ -290,8 +302,12 @@ fun RecentsScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(logs, key = { it.id }) { log ->
+                    val hasRecording = remember(log.id, recordings) {
+                        CallRecordingManager.findMatchingRecording(log, recordings) != null
+                    }
                     CallLogCard(
                         callLog = log,
+                        hasRecording = hasRecording,
                         onCallClick = { viewModel.startCall(log.number, overrideSimSlot = log.simSlot) },
                         onDetailsClick = { selectedLogForDetails = log }
                     )
@@ -303,96 +319,55 @@ fun RecentsScreen(
         }
     }
 
-    // Call Details Modal
+    // Call Details Modal with Call Recording Playback Options
     selectedLogForDetails?.let { log ->
-        AlertDialog(
-            onDismissRequest = { selectedLogForDetails = null },
-            title = {
-                Text(
-                    text = if (log.cachedName.isNotBlank()) log.cachedName else log.number,
-                    fontWeight = FontWeight.Bold
-                )
+        val matchedRecording = remember(log.id, recordings) {
+            CallRecordingManager.findMatchingRecording(log, recordings)
+        }
+        CallLogDetailsDialog(
+            log = log,
+            matchedRecording = matchedRecording,
+            playbackState = playbackState,
+            autoRecordEnabled = autoRecordCalls,
+            language = language,
+            onDismiss = {
+                viewModel.stopRecordingPlayback()
+                selectedLogForDetails = null
             },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Number: ${log.number}", fontSize = 14.sp)
-                    Text("Type: ${log.type.name} • SIM ${log.simSlot}", fontSize = 14.sp)
-                    Text(
-                        "Time: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(log.timestamp))}",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    if (log.durationSeconds > 0) {
-                        Text("Duration: ${log.durationSeconds} seconds", fontSize = 13.sp)
-                    }
-                    if (log.carrier.isNotBlank()) {
-                        Text("Operator: ${log.carrier}", fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
-                    }
-                    if (log.isSpam) {
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = SpamRed.copy(alpha = 0.15f),
-                            modifier = Modifier.padding(top = 4.dp)
-                        ) {
-                            Text(
-                                text = "Reported as: ${log.spamCategory}",
-                                color = SpamRed,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-                }
+            onCall = {
+                viewModel.stopRecordingPlayback()
+                viewModel.startCall(log.number, overrideSimSlot = log.simSlot)
+                selectedLogForDetails = null
             },
-            confirmButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = {
-                            viewModel.startCall(log.number, overrideSimSlot = log.simSlot)
-                            selectedLogForDetails = null
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = CallGreen)
-                    ) {
-                        Icon(Icons.Default.Call, contentDescription = "Call", modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Call (SIM ${log.simSlot})")
-                    }
-
-                    OutlinedButton(
-                        onClick = {
-                            viewModel.sendSms(context, log.number)
-                            selectedLogForDetails = null
-                        }
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.Message, contentDescription = "SMS", modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("SMS")
-                    }
-                }
+            onSms = {
+                viewModel.stopRecordingPlayback()
+                viewModel.sendSms(context, log.number)
+                selectedLogForDetails = null
             },
-            dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(
-                        onClick = {
-                            viewModel.blockNumber(log.number, log.cachedName, "Blocked from recents")
-                            selectedLogForDetails = null
-                        },
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = SpamRed)
-                    ) {
-                        Icon(Icons.Default.Block, contentDescription = "Block", modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Block")
-                    }
-
-                    IconButton(
-                        onClick = {
-                            viewModel.deleteCallLog(log.id)
-                            selectedLogForDetails = null
-                        }
-                    ) {
-                        Icon(Icons.Default.Delete, contentDescription = "Delete", tint = SpamRed)
-                    }
+            onBlock = {
+                viewModel.stopRecordingPlayback()
+                viewModel.blockNumber(log.number, log.cachedName, "Blocked from recents")
+                selectedLogForDetails = null
+            },
+            onDeleteLog = {
+                viewModel.stopRecordingPlayback()
+                viewModel.deleteCallLog(log.id)
+                selectedLogForDetails = null
+            },
+            onTogglePlayPause = { rec -> viewModel.toggleRecordingPlayback(rec) },
+            onSeekPlayback = { pos -> viewModel.seekRecordingPlayback(pos) },
+            onRewind10s = { viewModel.skipRecordingPlaybackBy(-10_000L) },
+            onForward10s = { viewModel.skipRecordingPlaybackBy(10_000L) },
+            onCycleSpeed = { viewModel.cycleRecordingPlaybackSpeed() },
+            onToggleSpeaker = { viewModel.toggleRecordingSpeaker() },
+            onTogglePinRecording = { rec -> viewModel.toggleRecordingPin(rec) },
+            onShareRecording = { rec -> viewModel.shareRecording(context, rec) },
+            onDeleteRecording = { rec -> viewModel.deleteRecording(rec) },
+            onOpenRecordingSettings = onOpenRecordingStorage?.let { openFn ->
+                {
+                    viewModel.stopRecordingPlayback()
+                    selectedLogForDetails = null
+                    openFn()
                 }
             }
         )

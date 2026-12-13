@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8" standalone="no"?>
 <resources>
     <string name="firestore_database_id" translatable="false">ai-studio-android-smartdia-db1599b7-fb02-464d-8f28-f94a32707353</string>
+    <string name="recaptcha_site_key" translatable="false">6LcqqkYuAAAAAGRA_Iee3EXle03q_XdwZb0q1FCk</string>
 </resources>

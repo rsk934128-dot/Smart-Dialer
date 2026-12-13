@@ -5,6 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -15,14 +17,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Message
 import androidx.compose.material.icons.filled.Call
-import androidx.compose.material.icons.filled.Message
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -48,7 +51,10 @@ import com.example.data.model.ContactEntity
 import com.example.ui.theme.AccentBlue
 import com.example.ui.theme.AvatarColors
 import com.example.ui.theme.CallGreen
+import com.example.ui.theme.VerifiedTeal
 import com.example.ui.theme.WarningAmber
+import com.example.util.ContactGroupingEngine
+import com.example.util.ContactInteractionMetrics
 
 @Composable
 fun ContactCard(
@@ -57,7 +63,9 @@ fun ContactCard(
     onSmsClick: () -> Unit,
     onFavoriteToggle: () -> Unit,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    metrics: ContactInteractionMetrics? = null,
+    nowMillis: Long = System.currentTimeMillis()
 ) {
     val avatarBg = AvatarColors[contact.avatarColorIndex % AvatarColors.size]
     val initials = contact.name.trim().take(1).uppercase()
@@ -104,7 +112,7 @@ fun ContactCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
                         text = contact.name,
@@ -112,8 +120,24 @@ fun ContactCard(
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
+                    if (metrics != null) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = AccentBlue.copy(alpha = 0.12f),
+                            modifier = Modifier.testTag("contact_rel_tag_${contact.id}")
+                        ) {
+                            Text(
+                                text = metrics.resolvedRelationshipTag,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = AccentBlue,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(2.dp))
@@ -134,6 +158,27 @@ fun ContactCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                }
+
+                if (metrics != null && metrics.callCount > 0) {
+                    Spacer(modifier = Modifier.height(3.dp))
+                    val relStr = ContactGroupingEngine.formatRelativeInteraction(
+                        metrics.lastCallTimestamp,
+                        nowMillis
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = VerifiedTeal.copy(alpha = 0.12f),
+                        modifier = Modifier.testTag("contact_freq_badge_${contact.id}")
+                    ) {
+                        Text(
+                            text = "${metrics.callCount} call${if (metrics.callCount == 1) "" else "s"} • $relStr",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = VerifiedTeal,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                        )
+                    }
                 }
             }
 
@@ -162,7 +207,7 @@ fun ContactCard(
                     .testTag("contact_sms_${contact.id}")
             ) {
                 Icon(
-                    imageVector = Icons.Default.Message,
+                    imageVector = Icons.AutoMirrored.Filled.Message,
                     contentDescription = "SMS",
                     tint = AccentBlue,
                     modifier = Modifier.size(18.dp)
@@ -233,16 +278,19 @@ fun FavoriteContactBubble(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AddContactDialog(
     initialNumber: String = "",
     onDismiss: () -> Unit,
-    onSave: (name: String, number: String, email: String, company: String) -> Unit
+    onSave: (name: String, number: String, email: String, company: String) -> Unit,
+    onSaveWithRelationship: ((name: String, number: String, email: String, company: String, relationshipTag: String) -> Unit)? = null
 ) {
     var name by remember { mutableStateOf("") }
     var number by remember { mutableStateOf(initialNumber) }
     var email by remember { mutableStateOf("") }
     var company by remember { mutableStateOf("") }
+    var selectedRelationshipTag by remember { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -284,13 +332,39 @@ fun AddContactDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                Text(
+                    text = "Relationship Tag (Optional)",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    listOf("Family", "Friends", "Work", "Business", "VIP", "Medical").forEach { tag ->
+                        FilterChip(
+                            selected = selectedRelationshipTag == tag,
+                            onClick = {
+                                selectedRelationshipTag = if (selectedRelationshipTag == tag) "" else tag
+                            },
+                            label = { Text(tag, fontSize = 11.sp) },
+                            modifier = Modifier.testTag("add_contact_tag_$tag")
+                        )
+                    }
+                }
             }
         },
         confirmButton = {
             Button(
                 onClick = {
                     if (name.isNotBlank() && number.isNotBlank()) {
-                        onSave(name, number, email, company)
+                        if (onSaveWithRelationship != null) {
+                            onSaveWithRelationship(name, number, email, company, selectedRelationshipTag)
+                        } else {
+                            onSave(name, number, email, company)
+                        }
                         onDismiss()
                     }
                 },

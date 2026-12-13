@@ -86,6 +86,8 @@ val KEYPAD_KEYS = listOf(
 fun T9KeypadInterface(
     inputQuery: String,
     matchCount: Int,
+    contactMatchCount: Int = matchCount,
+    callLogMatchCount: Int = 0,
     language: AppLanguage = AppLanguage.ENGLISH,
     availableSims: List<com.example.util.SimSlotInfo> = emptyList(),
     selectedSimSlot: Int = 1,
@@ -151,6 +153,8 @@ fun T9KeypadInterface(
                 T9MappingStrip(
                     queryPairs = queryPairs,
                     matchCount = matchCount,
+                    contactMatchCount = contactMatchCount,
+                    callLogMatchCount = callLogMatchCount,
                     language = language,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
                 )
@@ -172,9 +176,9 @@ fun T9KeypadInterface(
                     )
                     Text(
                         text = if (language == AppLanguage.BENGALI)
-                            "T9: নাম খুঁজতে ২–৯ চাপুন"
+                            "T9: কন্টাক্ট ও কল লগ খুঁজতে ২–৯ চাপুন"
                         else
-                            "T9: Tap 2–9 to search contacts",
+                            "T9: Tap 2–9 to search contacts & call logs",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
@@ -310,9 +314,12 @@ private fun SimSelectorRow(
 private fun T9MappingStrip(
     queryPairs: List<Pair<Char, String>>,
     matchCount: Int,
+    contactMatchCount: Int,
+    callLogMatchCount: Int,
     language: AppLanguage,
     modifier: Modifier = Modifier
 ) {
+    val hasAnyMatch = matchCount > 0 || contactMatchCount > 0 || callLogMatchCount > 0
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -360,11 +367,18 @@ private fun T9MappingStrip(
 
         Surface(
             shape = RoundedCornerShape(10.dp),
-            color = if (matchCount > 0) CallGreen.copy(alpha = 0.14f)
-            else MaterialTheme.colorScheme.surfaceVariant
+            color = if (hasAnyMatch) CallGreen.copy(alpha = 0.14f)
+            else MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier.testTag("t9_match_count_badge")
         ) {
             Text(
-                text = if (language == AppLanguage.BENGALI) {
+                text = if (callLogMatchCount > 0) {
+                    if (language == AppLanguage.BENGALI) {
+                        "$contactMatchCount কন্টাক্ট • $callLogMatchCount কল"
+                    } else {
+                        "$contactMatchCount contacts • $callLogMatchCount calls"
+                    }
+                } else if (language == AppLanguage.BENGALI) {
                     if (matchCount == 0) "কোনো মিল নেই" else "$matchCount টি মিল"
                 } else {
                     when (matchCount) {
@@ -375,7 +389,7 @@ private fun T9MappingStrip(
                 },
                 fontSize = 10.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = if (matchCount > 0) CallGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (hasAnyMatch) CallGreen else MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
             )
         }

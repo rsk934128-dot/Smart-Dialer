@@ -4,6 +4,7 @@ import android.os.Build
 import android.telecom.Call
 import android.telecom.CallScreeningService
 import com.example.data.db.AppDatabase
+import com.example.util.CallBlockingManager
 import com.example.util.SimManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -13,7 +14,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Screens real incoming carrier calls on Android 7.0+ (and direction-checked on Android 10+).
- * Automatically rejects calls from user-blocked numbers and passes legitimate calls cleanly to SmartInCallService.
+ * Automatically rejects calls matching blocked numbers, spam patterns, hidden-caller rules, or high-risk spam.
  */
 class SmartCallScreeningService : CallScreeningService() {
 
@@ -26,25 +27,35 @@ class SmartCallScreeningService : CallScreeningService() {
             true
         }
 
-        val rawNumber = callDetails.handle?.schemeSpecificPart.orEmpty()
-        if (!isIncoming || rawNumber.isBlank()) {
+        if (!isIncoming) {
             respondToCall(callDetails, CallResponse.Builder().build())
             return
         }
 
-        val cleanNumber = rawNumber.replace("[^0-9+]".toRegex(), "")
-        val isBlocked = runBlocking {
+        val rawNumber = callDetails.handle?.schemeSpecificPart.orEmpty()
+        val callerDisplayName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            callDetails.callerDisplayName.orEmpty()
+        } else {
+            ""
+        }
+
+        val blockingManager = CallBlockingManager(applicationContext)
+        val decision = runBlocking {
             withTimeoutOrNull(750L) {
                 try {
                     val dao = AppDatabase.getInstance(applicationContext, serviceScope).appDao()
-                    dao.isNumberBlocked(rawNumber) || (cleanNumber.isNotEmpty() && dao.isNumberBlocked(cleanNumber))
+                    blockingManager.evaluateIncomingCall(
+                        rawNumber = rawNumber,
+                        callerName = callerDisplayName,
+                        appDao = dao
+                    )
                 } catch (_: Exception) {
-                    false
+                    null
                 }
-            } ?: false
+            }
         }
 
-        if (isBlocked) {
+        if (decision?.shouldBlock == true) {
             val rejectResponse = CallResponse.Builder()
                 .setDisallowCall(true)
                 .setRejectCall(true)
@@ -60,11 +71,7 @@ class SmartCallScreeningService : CallScreeningService() {
                 CallStateEvent.IncomingRinging(
                     number = rawNumber,
                     simSlot = simSlot,
-                    callerDisplayName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        callDetails.callerDisplayName.orEmpty()
-                    } else {
-                        ""
-                    }
+                    callerDisplayName = callerDisplayName
                 )
             )
         }

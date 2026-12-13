@@ -19,15 +19,18 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.shape.RoundedCornerShape
+import android.Manifest
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.ReportProblem
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -67,14 +70,17 @@ import com.example.ui.theme.VerifiedTeal
 import com.example.ui.theme.WarningAmber
 import com.example.ui.viewmodel.AppLanguage
 import com.example.ui.viewmodel.DialerViewModel
+import com.example.util.CallRecordingManager
 import com.example.util.CarrierLookupEngine
 import com.example.util.DefaultDialerManager
+import com.example.util.PermissionHelper
 
 @Composable
 fun SpamShieldScreen(
     viewModel: DialerViewModel,
     modifier: Modifier = Modifier,
-    onNavigateToCallBlocking: (() -> Unit)? = null
+    onNavigateToCallBlocking: (() -> Unit)? = null,
+    onNavigateToCallRecordingStorage: (() -> Unit)? = null
 ) {
     val spamReports by viewModel.spamReports.collectAsState()
     val blockedNumbers by viewModel.blockedNumbers.collectAsState()
@@ -83,9 +89,12 @@ fun SpamShieldScreen(
     var lookupQuery by remember { mutableStateOf("") }
     var lookupResult by remember { mutableStateOf<String?>(null) }
     var isLookupSpam by remember { mutableStateOf(false) }
+    val manualAiLookupState by viewModel.manualAiLookupState.collectAsState()
 
-    var autoBlockHighRisk by remember { mutableStateOf(true) }
-    var blockHiddenNumbers by remember { mutableStateOf(false) }
+    val autoBlockHighRisk by viewModel.autoBlockHighRisk.collectAsState()
+    val blockHiddenNumbers by viewModel.blockHiddenNumbers.collectAsState()
+    val autoRecordCalls by viewModel.autoRecordCalls.collectAsState()
+    val recordingStorageStats by viewModel.recordingStorageStats.collectAsState()
     var showCallerIdOverlay by remember { mutableStateOf(true) }
 
     var showReportModal by remember { mutableStateOf(false) }
@@ -93,10 +102,31 @@ fun SpamShieldScreen(
     val context = LocalContext.current
     var isDefaultDialer by remember { mutableStateOf(DefaultDialerManager.isDefaultDialer(context)) }
     var hasOverlayPermission by remember { mutableStateOf(DefaultDialerManager.hasOverlayPermission(context)) }
+    var hasRecordAudioPerm by remember { mutableStateOf(PermissionHelper.hasRecordAudioPermission(context)) }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasRecordAudioPerm = granted
+        if (granted) {
+            viewModel.setAutoRecordCalls(true)
+            viewModel.showSnackbar(
+                if (language == AppLanguage.BENGALI) "স্বয়ংক্রিয় কল রেকর্ডিং চালু হয়েছে!"
+                else "Automatic call recording enabled!"
+            )
+        } else {
+            viewModel.setAutoRecordCalls(false)
+            viewModel.showSnackbar(
+                if (language == AppLanguage.BENGALI) "কল রেকর্ডিংয়ের জন্য মাইক্রোফোন অনুমতি দিন"
+                else "Grant Microphone permission to record calls"
+            )
+        }
+    }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         isDefaultDialer = DefaultDialerManager.isDefaultDialer(context)
         hasOverlayPermission = DefaultDialerManager.hasOverlayPermission(context)
+        hasRecordAudioPerm = PermissionHelper.hasRecordAudioPermission(context)
     }
 
     val defaultDialerLauncher = rememberLauncherForActivityResult(
@@ -448,8 +478,9 @@ fun SpamShieldScreen(
                                         lookupResult = "🚨 SPAM: ${match.reportedName} (${match.category})\nReports: ${match.reportsCount} users\nOperator: ${carrier.name}"
                                     } else {
                                         isLookupSpam = false
-                                        lookupResult = "✅ SAFE: No community spam reports found.\nOperator: ${carrier.name} (${carrier.country})"
+                                        lookupResult = "✅ LOCAL DB: No community spam reports found.\nOperator: ${carrier.name} (${carrier.country})"
                                     }
+                                    viewModel.runManualAiCallerLookup(lookupQuery)
                                 }
                             },
                             modifier = Modifier.testTag("btn_spam_lookup")
@@ -474,6 +505,18 @@ fun SpamShieldScreen(
                             )
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    com.example.ui.components.AiCallerInsightsCard(
+                        state = manualAiLookupState,
+                        language = language,
+                        darkOverlayStyle = false,
+                        onRetry = {
+                            if (lookupQuery.isNotBlank()) {
+                                viewModel.runManualAiCallerLookup(lookupQuery)
+                            }
+                        }
+                    )
                 }
             }
         }
@@ -503,7 +546,7 @@ fun SpamShieldScreen(
                         }
                         Switch(
                             checked = autoBlockHighRisk,
-                            onCheckedChange = { autoBlockHighRisk = it }
+                            onCheckedChange = { viewModel.setAutoBlockHighRisk(it) }
                         )
                     }
 
@@ -518,7 +561,7 @@ fun SpamShieldScreen(
                         }
                         Switch(
                             checked = blockHiddenNumbers,
-                            onCheckedChange = { blockHiddenNumbers = it }
+                            onCheckedChange = { viewModel.setBlockHiddenNumbers(it) }
                         )
                     }
 
@@ -535,6 +578,122 @@ fun SpamShieldScreen(
                             checked = showCallerIdOverlay,
                             onCheckedChange = { showCallerIdOverlay = it }
                         )
+                    }
+                }
+            }
+        }
+
+        // Call Recording & Storage Manager Card
+        item {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("card_call_recording_settings"),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(if (autoRecordCalls) CallGreen.copy(alpha = 0.16f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Mic,
+                                    contentDescription = "Automatic Call Recording",
+                                    tint = if (autoRecordCalls) CallGreen else MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            Column {
+                                Text(
+                                    text = if (language == AppLanguage.BENGALI) "স্বয়ংক্রিয় কল রেকর্ডিং" else "Automatic Call Recording",
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp
+                                )
+                                Text(
+                                    text = if (hasRecordAudioPerm) {
+                                        "Save call audio locally in app storage"
+                                    } else {
+                                        "Tap toggle to grant Microphone permission"
+                                    },
+                                    fontSize = 11.sp,
+                                    color = if (hasRecordAudioPerm) MaterialTheme.colorScheme.onSurfaceVariant else WarningAmber
+                                )
+                            }
+                        }
+
+                        Switch(
+                            checked = autoRecordCalls,
+                            onCheckedChange = { desired ->
+                                if (!desired) {
+                                    viewModel.setAutoRecordCalls(false)
+                                } else if (PermissionHelper.hasRecordAudioPermission(context)) {
+                                    hasRecordAudioPerm = true
+                                    viewModel.setAutoRecordCalls(true)
+                                } else {
+                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            },
+                            modifier = Modifier.testTag("switch_auto_call_recording")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${recordingStorageStats.totalFiles} saved • ${CallRecordingManager.formatFileSize(recordingStorageStats.totalBytes)} / ${CallRecordingManager.formatFileSize(recordingStorageStats.maxLimitBytes)}",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Pinned: ${recordingStorageStats.pinnedCount} • Freeable: ${CallRecordingManager.formatFileSize(recordingStorageStats.freeableBytes)}",
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        if (onNavigateToCallRecordingStorage != null) {
+                            OutlinedButton(
+                                onClick = onNavigateToCallRecordingStorage,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.testTag("btn_open_recording_storage")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Storage,
+                                    contentDescription = "Recording Storage Manager",
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = if (language == AppLanguage.BENGALI) "স্টোরেজ" else "Storage",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
                     }
                 }
             }
